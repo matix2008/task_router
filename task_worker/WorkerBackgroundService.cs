@@ -27,6 +27,8 @@ namespace task_worker
         private readonly string _deadLetterStreamKey;
         private readonly int _readBlockMs;
         private readonly int _readCount;
+        private readonly TimeSpan _statusTtl; // TTL для ключа task:status
+        private readonly TimeSpan _attemptsTtl; // TTL для ключа task:attempts
 
         /// <summary>
         /// Конструктор фоновой службы воркера. Считывает конфигурацию и настраивает параметры чтения streams.
@@ -52,6 +54,12 @@ namespace task_worker
 
             _readBlockMs = int.TryParse(config["Redis:ReadBlockMs"], out var b) ? b : 5000; // блокировать XREADGROUP на 5s
             _readCount = int.TryParse(config["Redis:ReadCount"], out var c) ? c : 1; // читать по 1 записи за раз
+
+            // TTL конфигурация: сколько хранить status/attempts после финального состояния (в днях).
+            var statusDays = int.TryParse(config["Reclaim:StatusTtlDays"], out var sd) ? sd : 7;
+            var attemptsDays = int.TryParse(config["Reclaim:AttemptsTtlDays"], out var ad) ? ad : 7;
+            _statusTtl = TimeSpan.FromDays(statusDays);
+            _attemptsTtl = TimeSpan.FromDays(attemptsDays);
         }
 
         /// <summary>
@@ -174,6 +182,8 @@ namespace task_worker
                             // Обновляем статус задачи в Redis: processing
                             var statusKey = $"task:status:{envelope.TaskId}";
                             await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "processing", startedAt = DateTimeOffset.UtcNow }));
+                            // Устанавливаем TTL для статуса, чтобы ключ не жил вечно
+                            await db.KeyExpireAsync(statusKey, _statusTtl);
 
                             // Вызываем dispatcher
                             WorkerResult resultObj;
@@ -187,9 +197,10 @@ namespace task_worker
 
                                 // Синхронизированная логика retry: НЕ отправляем в DLQ и НЕ ACK'им здесь.
                                 // Оставляем запись в pending — reclaimer позже выполнит XCLAIM/XAUTOCLAIM и применит политику retry.
-                                // Увеличиваем счётчик попыток и обновляем статус, чтобы было видно, что была попытка.
+                                // Увеличиваем счётчик попыток и обновляем status, чтобы было видно, что была попытка.
                                 var attemptsKey = $"task:attempts:{envelope.TaskId}";
                                 var attempts = (long)await db.StringIncrementAsync(attemptsKey);
+                                await db.KeyExpireAsync(attemptsKey, _attemptsTtl);
                                 await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = ex.Message, attempts, processedAt = DateTimeOffset.UtcNow }));
 
                                 // Не делаем AcknowledgeAsync — оставляем в pending для reclaimer'а.
@@ -218,6 +229,8 @@ namespace task_worker
 
                                 // Обновляем per-task статус
                                 await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = resultObj.Success ? "succeeded" : "failed", processedAt = DateTimeOffset.UtcNow, error = resultObj.ErrorMessage }));
+                                // На финальном состоянии ставим TTL
+                                await db.KeyExpireAsync(statusKey, _statusTtl);
 
                                 // ACK оригинальной записи
                                 await AcknowledgeAsync(db, entryId);
@@ -289,6 +302,23 @@ namespace task_worker
 
                     var rawJson = JsonSerializer.Serialize(dict);
                     await d.ExecuteAsync("XADD", _deadLetterStreamKey, "*", "originalId", id, "raw", rawJson, "error", error, "failedAt", DateTimeOffset.UtcNow.ToString("o"));
+                    // Ставим TTL для ключей статуса/attempts при ошибке, чтобы не хранить их вечно
+                    try
+                    {
+                        var taskIdCandidate = dict.ContainsKey("taskId") ? dict["taskId"] : null;
+                        if (!string.IsNullOrEmpty(taskIdCandidate))
+                        {
+                            var statusKeyLocal = $"task:status:{taskIdCandidate}";
+                            await d.KeyExpireAsync(statusKeyLocal, _statusTtl);
+
+                            var attemptsKeyLocal = $"task:attempts:{taskIdCandidate}";
+                            await d.KeyExpireAsync(attemptsKeyLocal, _attemptsTtl);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // best-effort
+                    }
                 }
                 catch (Exception e)
                 {
