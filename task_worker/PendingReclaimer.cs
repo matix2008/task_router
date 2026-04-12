@@ -86,7 +86,8 @@ namespace task_worker
             {
                 try
                 {
-                    // Если включён XAUTOCLAIM — используем его и НЕ выполняем XPENDING+XCLAIM в той же итерации.
+                    // Если включён XAUTOCLAIM — используем его и НЕ выполняем XPENDING+XCLAIM в той же итерации,
+                    // но только если XAUTOCLAIM действительно вернул и мы обработали хотя бы одну запись.
                     if (_useXAutoClaim)
                     {
                         try
@@ -106,14 +107,19 @@ namespace task_worker
                                     {
                                         var entries = (RedisResult[])entriesRes;
                                         // Обрабатываем каждую запись, как если бы мы её claim'или
-                                        await ProcessClaimedEntries(entries, db);
+                                        var processedCount = await ProcessClaimedEntries(entries, db);
+
+                                        // Если XAUTOCLAIM вернул и мы обработали хотя бы одну запись — пропускаем XPENDING в этой итерации.
+                                        if (processedCount > 0)
+                                        {
+                                            await Task.Delay(_intervalMs, stoppingToken);
+                                            continue;
+                                        }
                                     }
                                 }
                             }
 
-                            // Если XAUTOCLAIM сработал успешно, ждем интервал и переходим к следующей итерации
-                            await Task.Delay(_intervalMs, stoppingToken);
-                            continue;
+                            // Если XAUTOCLAIM сработал, но не вернул записей, продолжаем к XPENDING ветке.
                         }
                         catch (RedisServerException ex)
                         {
@@ -199,8 +205,10 @@ namespace task_worker
 
             // Вспомогательный метод: обработка массива заявленных записей из XCLAIM/XAUTOCLAIM
             // Примечание: это локальная функция, поэтому используем обычный комментарий.
-            async Task ProcessClaimedEntries(RedisResult[] entries, IDatabase db)
+            async Task<int> ProcessClaimedEntries(RedisResult[] entries, IDatabase db)
             {
+                var processed = 0;
+
                 foreach (var rawEntry in entries)
                 {
                     try
@@ -224,6 +232,7 @@ namespace task_worker
                             // если нет taskId — перемещаем в DLQ и ACK
                             await SendToDeadLetterAsync(db, entryId, dict, "missing taskId");
                             await AcknowledgeAsync(db, entryId);
+                            processed++;
                             continue;
                         }
 
@@ -237,6 +246,7 @@ namespace task_worker
                             await SendToDeadLetterAsync(db, entryId, dict, $"max attempts {attempts}");
                             await AcknowledgeAsync(db, entryId);
                             await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", attempts, processedAt = DateTimeOffset.UtcNow }));
+                            processed++;
                             continue;
                         }
 
@@ -254,6 +264,7 @@ namespace task_worker
                                 // Некорректный payload — отправляем в DLQ
                                 await SendToDeadLetterAsync(db, entryId, dict, "invalid payload json");
                                 await AcknowledgeAsync(db, entryId);
+                                processed++;
                                 continue;
                             }
                         }
@@ -282,6 +293,7 @@ namespace task_worker
                             _logger.LogError(ex, "Dispatcher failed while processing reclaimed entry {EntryId}", entryId);
                             // Оставляем запись в pending (мы владеем ею), но обновляем статус
                             await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", error = ex.Message, attempts, processedAt = DateTimeOffset.UtcNow }));
+                            processed++;
                             continue;
                         }
 
@@ -300,6 +312,8 @@ namespace task_worker
                             await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", error = res.ErrorMessage, attempts, processedAt = DateTimeOffset.UtcNow }));
                             _logger.LogWarning("Reclaimed task processing failed: taskId={TaskId}, error={Error}", taskId, res.ErrorMessage);
                         }
+
+                        processed++;
                     }
                     catch (Exception ex)
                     {
@@ -307,33 +321,35 @@ namespace task_worker
                     }
                 }
 
-                async Task AcknowledgeAsync(IDatabase d, string id)
-                {
-                    try
-                    {
-                        await d.ExecuteAsync("XACK", _streamKey, _groupName, id);
-                    }
-                    catch (Exception e)
-                    {
-                        _logger.LogError(e, "Failed to XACK id={Id}", id);
-                    }
-                }
+                return processed;
+            }
 
-                async Task SendToDeadLetterAsync(IDatabase d, string id, Dictionary<string, string> dict, string error)
+            async Task AcknowledgeAsync(IDatabase d, string id)
+            {
+                try
                 {
-                    try
-                    {
-                        var rawJson = JsonSerializer.Serialize(dict);
-                        await d.ExecuteAsync("XADD", _deadLetterStreamKey, "*",
-                            "originalId", id,
-                            "raw", rawJson,
-                            "error", error,
-                            "failedAt", DateTimeOffset.UtcNow.ToString("o"));
-                    }
-                    catch (Exception e)
-                    {
-                        _logger.LogError(e, "Failed to send entry {EntryId} to DLQ", id);
-                    }
+                    await d.ExecuteAsync("XACK", _streamKey, _groupName, id);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(e, "Failed to XACK id={Id}", id);
+                }
+            }
+
+            async Task SendToDeadLetterAsync(IDatabase d, string id, Dictionary<string, string> dict, string error)
+            {
+                try
+                {
+                    var rawJson = JsonSerializer.Serialize(dict);
+                    await d.ExecuteAsync("XADD", _deadLetterStreamKey, "*",
+                        "originalId", id,
+                        "raw", rawJson,
+                        "error", error,
+                        "failedAt", DateTimeOffset.UtcNow.ToString("o"));
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(e, "Failed to send entry {EntryId} to DLQ", id);
                 }
             }
         }
