@@ -185,10 +185,14 @@ namespace task_worker
                             {
                                 _logger.LogError(ex, "Dispatcher failed for taskId={TaskId}", envelope.TaskId);
 
-                                // В случае исключения — фиксируем как failed и отправляем в DLQ
-                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = ex.Message, processedAt = DateTimeOffset.UtcNow }));
-                                await SendToDeadLetterAsync(db, entryId, entryArr, ex.Message);
-                                await AcknowledgeAsync(db, entryId);
+                                // Синхронизированная логика retry: НЕ отправляем в DLQ и НЕ ACK'им здесь.
+                                // Оставляем запись в pending — reclaimer позже выполнит XCLAIM/XAUTOCLAIM и применит политику retry.
+                                // Увеличиваем счётчик попыток и обновляем статус, чтобы было видно, что была попытка.
+                                var attemptsKey = $"task:attempts:{envelope.TaskId}";
+                                var attempts = (long)await db.StringIncrementAsync(attemptsKey);
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = ex.Message, attempts, processedAt = DateTimeOffset.UtcNow }));
+
+                                // Не делаем AcknowledgeAsync — оставляем в pending для reclaimer'а.
                                 continue;
                             }
 
