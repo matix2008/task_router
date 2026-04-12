@@ -9,6 +9,12 @@
     <DockerfileContext>.</DockerfileContext>
   </PropertyGroup>
 
+  <!-- Исключаем файлы из каталога task_worker, чтобы они не компилировались в состав основного проекта. -->
+  <ItemGroup>
+    <Compile Remove="task_worker\**\*.cs" />
+    <None Remove="task_worker\**\*.*" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="8.0.24" />
     <PackageReference Include="StackExchange.Redis" Version="2.11.8" />
