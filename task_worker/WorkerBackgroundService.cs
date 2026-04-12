@@ -4,22 +4,38 @@ using StackExchange.Redis;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
+using System;
+using System.Collections.Generic;
 
 namespace task_worker
 {
     /// <summary>
-    /// Фоновая служба, которая опрашивает входную Redis-очередь, разбирает задачу,
-    /// отправляет её в TaskDispatcher и кладёт результат в исходящую очередь.
-    /// Простая реализация с polling-ом — можно заменить на блокирующий BRPOP при необходимости.
+    /// Фоновая служба-воркер, реализованная поверх Redis Streams (consumer group).
+    /// Читает записи из stream'а, dispatch'ит их на worker'ы, ACK'ит и записывает результаты
+    /// в исходящий stream или в dead-letter при ошибках. Также обновляет per-task статус.
+    ///
+    /// Комментарии и поведение:
+    /// - При старте создаём consumer group (если ещё не создана).
+    /// - Читаем новые записи командой XREADGROUP BLOCK ... STREAMS streamKey >
+    /// - После успешной обработки делаем XACK и XADD в исходящий stream, обновляем status key.
+    /// - При ошибке перемещаем запись в DLQ (tasks:dead) и XACK'им оригинал, чтобы она не оставалась в pending.
+    ///
+    /// Примечание: это упрощённая реализация — можно добавить логику XCLAIM/XPENDING для обработки "зависших" записей
+    /// и счётчик попыток (retry) с экспоненциальной задержкой.
     /// </summary>
     public sealed class WorkerBackgroundService : BackgroundService
     {
         private readonly ILogger<WorkerBackgroundService> _logger;
         private readonly IConnectionMultiplexer _redis;
         private readonly TaskDispatcher _dispatcher;
-        private readonly string _incomingKey;
-        private readonly string _outgoingKey;
-        private readonly TimeSpan _pollDelay = TimeSpan.FromSeconds(1);
+        private readonly string _streamKey;
+        private readonly string _groupName;
+        private readonly string _consumerName;
+        private readonly string _outgoingStreamKey;
+        private readonly string _deadLetterStreamKey;
+        private readonly int _readBlockMs;
+        private readonly int _readCount;
 
         public WorkerBackgroundService(
             ILogger<WorkerBackgroundService> logger,
@@ -31,71 +47,190 @@ namespace task_worker
             _redis = redis;
             _dispatcher = dispatcher;
 
-            _incomingKey = config["Redis:QueueKey"] ?? "tasks:incoming";
-            _outgoingKey = config["Redis:OutgoingQueueKey"] ?? "tasks:outgoing";
+            // Ключи и параметры из конфигурации (appsettings или переменные окружения).
+            _streamKey = config["Redis:StreamKey"] ?? "tasks:stream";
+            _groupName = config["Redis:GroupName"] ?? "task_consumers";
+            // consumerName должен быть уникальным для каждого экземпляра воркера; используем имя хоста + GUID.
+            _consumerName = Environment.MachineName + ":" + Guid.NewGuid().ToString("N");
+
+            _outgoingStreamKey = config["Redis:OutgoingStreamKey"] ?? "tasks:outgoing";
+            _deadLetterStreamKey = config["Redis:DeadLetterStreamKey"] ?? "tasks:dead";
+
+            _readBlockMs = int.TryParse(config["Redis:ReadBlockMs"], out var b) ? b : 5000; // блокировать XREADGROUP на 5s
+            _readCount = int.TryParse(config["Redis:ReadCount"], out var c) ? c : 1; // читать по 1 записи за раз
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             var db = _redis.GetDatabase();
 
-            _logger.LogInformation("WorkerBackgroundService started. Incoming={Incoming}, Outgoing={Outgoing}", _incomingKey, _outgoingKey);
+            _logger.LogInformation("WorkerBackgroundService (streams) started. Stream={Stream}, Group={Group}, Consumer={Consumer}", _streamKey, _groupName, _consumerName);
+
+            // Попытка создать consumer group — если группа уже существует, игнорируем ошибку BUSYGROUP.
+            try
+            {
+                await db.ExecuteAsync("XGROUP", "CREATE", _streamKey, _groupName, "$", "MKSTREAM");
+                _logger.LogInformation("Created consumer group {Group} on stream {Stream}", _groupName, _streamKey);
+            }
+            catch (RedisServerException ex)
+            {
+                // BUSYGROUP ошибка означает, что группа уже существует — это нормально.
+                if (ex.Message is null || !ex.Message.Contains("BUSYGROUP", StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogWarning(ex, "Unexpected error while creating consumer group");
+                }
+                else
+                {
+                    _logger.LogInformation("Consumer group {Group} already exists", _groupName);
+                }
+            }
 
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
                 {
-                    // Забираем элемент справа (FIFO вместе с ListLeftPush используемый в основном сервисе).
-                    var json = await db.ListRightPopAsync(_incomingKey);
+                    // Храним результат XREADGROUP в RedisResult и потом парсим.
+                    var result = await db.ExecuteAsync(
+                        "XREADGROUP",
+                        "GROUP", _groupName, _consumerName,
+                        "BLOCK", _readBlockMs,
+                        "COUNT", _readCount,
+                        "STREAMS", _streamKey, ">");
 
-                    if (json.IsNullOrEmpty)
+                    if (result.IsNull)
                     {
-                        // Пауза между итерациями, чтобы не перегружать CPU/Redis.
-                        await Task.Delay(_pollDelay, stoppingToken);
+                        // Ничего не прочитали — повторяем цикл.
                         continue;
                     }
 
-                    TaskEnvelope? envelope = null;
-                    try
+                    // Формат результата: [ [ streamName, [ [id, [field, value, ...]], ... ] ] ]
+                    var streams = (RedisResult[])result;
+
+                    foreach (var stream in streams)
                     {
-                        envelope = JsonSerializer.Deserialize<TaskEnvelope>(json!);
+                        var streamArr = (RedisResult[])stream;
+                        if (streamArr.Length < 2)
+                            continue;
+
+                        var entries = (RedisResult[])streamArr[1];
+
+                        foreach (var entry in entries)
+                        {
+                            var entryArr = (RedisResult[])entry;
+                            var entryId = (string)entryArr[0];
+                            var keyVals = (RedisResult[])entryArr[1];
+
+                            // Распаковываем поля в словарь
+                            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            for (int i = 0; i < keyVals.Length; i += 2)
+                            {
+                                var k = (string)keyVals[i];
+                                var v = (string)keyVals[i + 1];
+                                dict[k] = v;
+                            }
+
+                            // Пытаемся собрать TaskEnvelope из полей.
+                            TaskEnvelope? envelope = null;
+                            try
+                            {
+                                // Ожидаем, что payload сохранён как JSON string в поле "payload".
+                                var taskId = dict.ContainsKey("taskId") ? Guid.Parse(dict["taskId"]) : Guid.NewGuid();
+                                var enqueuedAt = dict.ContainsKey("enqueuedAt") && DateTimeOffset.TryParse(dict["enqueuedAt"], out var dto) ? dto : DateTimeOffset.UtcNow;
+                                var type = dict.ContainsKey("type") ? dict["type"] : null;
+                                var priority = dict.ContainsKey("priority") && int.TryParse(dict["priority"], out var p) ? p : (int?)null;
+                                var source = dict.ContainsKey("source") ? dict["source"] : null;
+
+                                JsonElement payload = default;
+                                if (dict.ContainsKey("payload"))
+                                {
+                                    using var doc = JsonDocument.Parse(dict["payload"]);
+                                    payload = doc.RootElement.Clone();
+                                }
+
+                                envelope = new TaskEnvelope
+                                {
+                                    TaskId = taskId,
+                                    EnqueuedAt = enqueuedAt,
+                                    Type = type,
+                                    Payload = payload,
+                                    Priority = priority,
+                                    Source = source
+                                };
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Failed to build envelope from stream entry {EntryId}", entryId);
+                                // Перемещаем в DLQ и ACK'им оригинал, чтобы не застрявать в pending.
+                                await SendToDeadLetterAsync(db, entryId, entryArr, ex.Message);
+                                await AcknowledgeAsync(db, entryId);
+                                continue;
+                            }
+
+                            if (envelope is null)
+                            {
+                                _logger.LogWarning("Envelope is null for entry {EntryId}", entryId);
+                                await AcknowledgeAsync(db, entryId);
+                                continue;
+                            }
+
+                            // Обновляем статус задачи в Redis: processing
+                            var statusKey = $"task:status:{envelope.TaskId}";
+                            await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "processing", startedAt = DateTimeOffset.UtcNow }));
+
+                            // Вызываем dispatcher
+                            WorkerResult resultObj;
+                            try
+                            {
+                                resultObj = await _dispatcher.DispatchAsync(envelope, stoppingToken);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Dispatcher failed for taskId={TaskId}", envelope.TaskId);
+
+                                // В случае исключения — фиксируем как failed и отправляем в DLQ
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = ex.Message, processedAt = DateTimeOffset.UtcNow }));
+                                await SendToDeadLetterAsync(db, entryId, entryArr, ex.Message);
+                                await AcknowledgeAsync(db, entryId);
+                                continue;
+                            }
+
+                            // На успешную или неуспешную обработку формируем исходящее сообщение и ACK'им запись
+                            var outgoing = new
+                            {
+                                envelope.TaskId,
+                                envelope.EnqueuedAt,
+                                envelope.Type,
+                                envelope.Source,
+                                envelope.Priority,
+                                processedAt = DateTimeOffset.UtcNow,
+                                success = resultObj.Success,
+                                error = resultObj.ErrorMessage,
+                                result = resultObj.OutgoingPayload
+                            };
+
+                            // Записываем результат в исходящий stream
+                            try
+                            {
+                                var outgoingJson = JsonSerializer.Serialize(outgoing);
+                                await db.ExecuteAsync("XADD", _outgoingStreamKey, "*", "taskId", envelope.TaskId.ToString(), "payload", outgoingJson);
+
+                                // Обновляем per-task статус
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = resultObj.Success ? "succeeded" : "failed", processedAt = DateTimeOffset.UtcNow, error = resultObj.ErrorMessage }));
+
+                                // ACK оригинальной записи
+                                await AcknowledgeAsync(db, entryId);
+
+                                _logger.LogInformation("Task processed: taskId={TaskId}, success={Success}", envelope.TaskId, resultObj.Success);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "Failed to write outgoing or ack for taskId={TaskId}", envelope.TaskId);
+                                // В случае ошибки записи результата — отправляем в DLQ и ACK'им, чтобы не повторять бесконечно.
+                                await SendToDeadLetterAsync(db, entryId, entryArr, ex.Message);
+                                await AcknowledgeAsync(db, entryId);
+                            }
+                        }
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Failed to deserialize task from queue. Raw: {Raw}", json);
-                        // Если сообщение некорректно, игнорируем его (или можно переместить в dead-letter).
-                        continue;
-                    }
-
-                    if (envelope is null)
-                    {
-                        _logger.LogWarning("Deserialized envelope is null. Raw: {Raw}", json);
-                        continue;
-                    }
-
-                    // Выполняем обработку через диспетчер.
-                    var result = await _dispatcher.DispatchAsync(envelope, stoppingToken);
-
-                    // Формируем сообщение для исходящей очереди — включаем статус и исходный конверт.
-                    var outgoing = new
-                    {
-                        envelope.TaskId,
-                        envelope.EnqueuedAt,
-                        envelope.Type,
-                        envelope.Source,
-                        envelope.Priority,
-                        processedAt = DateTimeOffset.UtcNow,
-                        success = result.Success,
-                        error = result.ErrorMessage,
-                        result = result.OutgoingPayload
-                    };
-
-                    var outgoingJson = JsonSerializer.Serialize(outgoing);
-
-                    // Помещаем результат в исходящую очередь (справа или слева по соглашению — используйте консистентно).
-                    await db.ListLeftPushAsync(_outgoingKey, outgoingJson);
-
-                    _logger.LogInformation("Task processed: taskId={TaskId}, success={Success}", envelope.TaskId, result.Success);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -103,13 +238,49 @@ namespace task_worker
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Unhandled error in WorkerBackgroundService loop.");
-                    // Небольшая пауза на случай неисправности Redis/сети.
+                    _logger.LogError(ex, "Unhandled error in Stream processing loop.");
                     await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
                 }
             }
 
             _logger.LogInformation("WorkerBackgroundService stopping.");
+
+            // Локальные helper-методы
+            async Task AcknowledgeAsync(IDatabase d, string id)
+            {
+                try
+                {
+                    await d.ExecuteAsync("XACK", _streamKey, _groupName, id);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(e, "Failed to XACK id={Id}", id);
+                }
+            }
+
+            async Task SendToDeadLetterAsync(IDatabase d, string id, RedisResult[] entryArrLocal, string error)
+            {
+                try
+                {
+                    // Сформируем простую запись в DLQ: originalId, rawFields, error, when
+                    // rawFields соберем из entryArrLocal[1]
+                    var kv = (RedisResult[])entryArrLocal[1];
+                    var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < kv.Length; i += 2)
+                    {
+                        var k = (string)kv[i];
+                        var v = (string)kv[i + 1];
+                        dict[k] = v;
+                    }
+
+                    var rawJson = JsonSerializer.Serialize(dict);
+                    await d.ExecuteAsync("XADD", _deadLetterStreamKey, "*", "originalId", id, "raw", rawJson, "error", error, "failedAt", DateTimeOffset.UtcNow.ToString("o"));
+                }
+                catch (Exception e)
+                {
+                    _logger.LogError(e, "Failed to send entry {EntryId} to DLQ", id);
+                }
+            }
         }
     }
 }

@@ -1,19 +1,25 @@
-using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.IdentityModel.Tokens;
-using Microsoft.OpenApi;
-using StackExchange.Redis;
-using System.Collections.Generic;
-using System.Security.Claims;
-using System.Text.Json;
-using task_router.Contracts;
+using Microsoft.AspNetCore.Authentication.JwtBearer; // подключаем обработчик JWT Bearer
+using Microsoft.IdentityModel.Tokens; // типы для валидации токенов
+using Microsoft.OpenApi; // типы OpenAPI/Swagger
+using StackExchange.Redis; // клиент Redis (StackExchange.Redis)
+using System.Collections.Generic; // коллекции (List, Dictionary и т.д.)
+using System.Security.Claims; // тип ClaimTypes для ролей
+using System.Text.Json; // сериализация/десериализация JSON
+using task_router.Contracts; // модели запросов/ответов (SubmitTaskRequest, SubmitTaskResponse)
 
 
-// Точка входа приложения (top-level statements в .NET 6+ / C# 9+).
-// Этот файл настраивает веб-приложение с минимальными API-эндпоинтами.
-var builder = WebApplication.CreateBuilder(args);
+var builder = WebApplication.CreateBuilder(args); // создаём билдера приложения (конфигурация, DI, logging)
+
+// Проверяем конфигурацию: обязательный ключ Redis:StreamKey — система теперь использует только Streams.
+// Если ключ не задан, останавливаем запуск приложения (fail-fast), чтобы не допустить незаметного поведения.
+var requiredStreamKey = builder.Configuration["Redis:StreamKey"];
+if (string.IsNullOrWhiteSpace(requiredStreamKey))
+{
+    throw new InvalidOperationException("Configuration 'Redis:StreamKey' is required when using Redis Streams only.");
+}
 
 // --------------------------------------------------------------------------------
-// Swagger — документация/инструмент для тестирования API в браузере
+// Swagger — документация/инструмент для тестирования API в браузе
 // --------------------------------------------------------------------------------
 // Регистрируем генерацию OpenAPI/Swagger для облегчения тестирования и отладки.
 builder.Services.AddEndpointsApiExplorer();
@@ -23,10 +29,10 @@ builder.Services.AddSwaggerGen(options =>
     // указать заголовок Authorization: Bearer <token> при тестировании защищённых эндпоинтов.
     options.AddSecurityDefinition("bearer", new OpenApiSecurityScheme
     {
-        Type = SecuritySchemeType.Http,
-        Scheme = "bearer",
-        BearerFormat = "JWT",
-        Description = "JWT Authorization header using the Bearer scheme."
+        Type = SecuritySchemeType.Http, // указываем HTTP схему
+        Scheme = "bearer", // схема Bearer
+        BearerFormat = "JWT", // формат токена JWT
+        Description = "JWT Authorization header using the Bearer scheme." // описание в UI
     });
 
     // В новых версиях (v10+) сигнатура AddSecurityRequirement отличается — здесь
@@ -43,21 +49,16 @@ builder.Services.AddSwaggerGen(options =>
 // --------------------------------------------------------------------------------
 // Используем встроенный обработчик JWT. Токены будут валидироваться в соответствии
 // с параметрами, заданными ниже (например, Authority для Keycloak).
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(options =>
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme) // добавляем схему аутентификации
+    .AddJwtBearer(options => // настраиваем обработчик JWT
     {
-        // Адрес авторитетного сервера (например, Keycloak) подаётся через конфигурацию.
-        options.Authority = builder.Configuration["Auth:Keycloak:Authority"];
-        // Отключаем требование HTTPS для метаданных локально (удобно при разработке).
-        options.RequireHttpsMetadata = false; // локально без HTTPS
+        options.Authority = builder.Configuration["Auth:Keycloak:Authority"]; // URL authority (Keycloak)
+        options.RequireHttpsMetadata = false; // локально без HTTPS разрешаем
 
-        // Параметры валидации токенов.
         options.TokenValidationParameters = new TokenValidationParameters
         {
-            // Для удобства в примере не валидируем конкретную аудиторию.
-            ValidateAudience = false,          // для тренировки проще; позже ужесточим
-            // Указываем, что роли берутся из claim'а с типом ClaimTypes.Role.
-            RoleClaimType = ClaimTypes.Role
+            ValidateAudience = false,          // в примере не валидируем audience
+            RoleClaimType = ClaimTypes.Role // указываем тип claim для ролей
         };
     });
 
@@ -65,10 +66,9 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
 // Настройка авторизации — определяем политики доступа
 // --------------------------------------------------------------------------------
 // Добавляем политику "submit": пользователь должен иметь роль "submit".
-builder.Services.AddAuthorization(options =>
+builder.Services.AddAuthorization(options => // регистрируем политику авторизации
 {
-    // Политика может быть применена к эндпоинтам через RequireAuthorization("submit").
-    options.AddPolicy("submit", p => p.RequireRole("submit"));
+    options.AddPolicy("submit", p => p.RequireRole("submit")); // policy требует роль submit
 });
 
 // --------------------------------------------------------------------------------
@@ -78,12 +78,9 @@ builder.Services.AddAuthorization(options =>
 // использования StackExchange.Redis: один экземпляр на всё приложение.
 builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>
 {
-    // Получаем конфигурацию из IConfiguration (appsettings.*.json, переменные окружения и т.д.).
-    var cfg = sp.GetRequiredService<IConfiguration>();
-    // Извлекаем строку подключения Redis; если не задана — используем локальную по умолчанию.
-    var cs = cfg["Redis:ConnectionString"] ?? "localhost:6379";
-    // Подключаемся к Redis и возвращаем мультиплексор.
-    return ConnectionMultiplexer.Connect(cs);
+    var cfg = sp.GetRequiredService<IConfiguration>(); // получаем IConfiguration из DI
+    var cs = cfg["Redis:ConnectionString"] ?? "localhost:6379"; // читаем строку подключения
+    return ConnectionMultiplexer.Connect(cs); // создаём и возвращаем мультиплексор Redis
 });
 
 // Строим приложение (создаёт WebApplication из накопленных настроек сервисов и middleware).
@@ -93,69 +90,65 @@ var app = builder.Build();
 // Middleware pipeline
 // --------------------------------------------------------------------------------
 // Подключаем Swagger UI и генератор — это даёт удобный веб-интерфейс для тестирования API.
-app.UseSwagger();
-app.UseSwaggerUI();
+app.UseSwagger(); // включаем middleware для Swagger JSON
+app.UseSwaggerUI(); // включаем middleware для Swagger UI (веб-интерфейс)
 
 // Подключаем аутентификацию и авторизацию — важно делать UseAuthentication() до использования
 // авторизации и до вызова защищённых эндпоинтов.
-app.UseAuthentication();
-app.UseAuthorization();
+app.UseAuthentication(); // включаем middleware аутентификации
+app.UseAuthorization(); // включаем middleware авторизации
 
 #if DEBUG
 // --------------------------------------------------------------------------------
 // Отладочные эндпоинты (доступны только в режиме DEBUG)
 // --------------------------------------------------------------------------------
 // Простой health-check по корню для быстрого тестирования, что сервис запущен.
-app.MapGet("/", () => Results.Ok(new { status = "ok" }));
+app.MapGet("/", () => Results.Ok(new { status = "ok" })); // корневой GET для отладки
 
 // /whoami — возвращает claims текущего аутентифицированного пользователя.
 // Это удобно при отладке токенов и ролей.
 app.MapGet("/whoami", (ClaimsPrincipal user) =>
     Results.Ok(user.Claims.Select(c => new { c.Type, c.Value })))
-.RequireAuthorization();
+.RequireAuthorization(); // данный эндпоинт требует авторизации
 #endif
 
 // --------------------------------------------------------------------------------
 // Общий health-check (всегда доступен)
 // --------------------------------------------------------------------------------
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+app.MapGet("/health", () => Results.Ok(new { status = "ok" })); // публичный health-check
 
 // --------------------------------------------------------------------------------
 // Основной эндпоинт: /submitTask
 // --------------------------------------------------------------------------------
 // Этот endpoint принимает объект `SubmitTaskRequest`, валидирует его, формирует
-// оболочку задачи (envelope), сериализует в JSON и кладёт в Redis-список (очередь).
+// оболочку задачи (envelope), сериализует в JSON и КРАЙНЕ ВАЖНО — помещает в Redis Stream.
 // Эндпоинт защищён политикой "submit" — только пользователи с ролью "submit" могут вызвать.
-app.MapPost("/submitTask", (SubmitTaskRequest request, ILogger<Program> logger, IConnectionMultiplexer redis, IConfiguration config) =>
+app.MapPost("/submitTask", async (SubmitTaskRequest request, ILogger<Program> logger, IConnectionMultiplexer redis, IConfiguration config) =>
 {
     // Валидация входных данных — собираем ошибки в словарь (ключ => список сообщений).
-    var errors = new Dictionary<string, string[]>();
+    var errors = new Dictionary<string, string[]>(); // создаём словарь для ошибок валидации
 
     // Проверяем, что поле `Type` заполнено непустой строкой.
-    if (string.IsNullOrWhiteSpace(request.Type))
-        errors["type"] = ["Field 'type' is required."];
+    if (string.IsNullOrWhiteSpace(request.Type)) // если type пустой
+        errors["type"] = new[] { "Field 'type' is required." }; // добавляем ошибку
 
     // Проверяем, что `Payload` присутствует (может быть произвольным объектом).
-    if (request.Payload is null)
-        errors["payload"] = ["Field 'payload' is required."];
+    if (request.Payload is null) // если payload отсутствует
+        errors["payload"] = new[] { "Field 'payload' is required." }; // добавляем ошибку
 
     // Если задан приоритет, убеждаемся, что он в допустимом диапазоне 0..5.
-    if (request.Priority is not null && (request.Priority < 0 || request.Priority > 5))
-        errors["priority"] = ["Field 'priority' must be in range 0..5."];
+    if (request.Priority is not null && (request.Priority < 0 || request.Priority > 5)) // проверяем диапазон
+        errors["priority"] = new[] { "Field 'priority' must be in range 0..5." }; // добавляем ошибку
 
     // Если есть ошибки — возвращаем 400 с подробностями валидации.
     if (errors.Count > 0)
-        return Results.ValidationProblem(errors);
+        return Results.ValidationProblem(errors); // возвращаем детализацию ошибок
 
-    // Генерируем идентификатор задачи и время постановки в очередь.
-    var taskId = Guid.NewGuid();
-    var enqueuedAt = DateTimeOffset.UtcNow;
 
-    // Ключ очереди в Redis можно задать в конфигурации; если не задан — используется "tasks:incoming".
-    var queueKey = config["Redis:QueueKey"] ?? "tasks:incoming";
+    var taskId = Guid.NewGuid(); // генерируем уникальный идентификатор задачи
+    var enqueuedAt = DateTimeOffset.UtcNow; // фиксируем время постановки в очередь
 
-    // Формируем «конверт» задачи — объект со служебными полями и самим payload'ом.
-    var envelope = new
+    var envelope = new // формируем объект-оболочку для задачи
     {
         taskId,
         enqueuedAt,
@@ -165,18 +158,33 @@ app.MapPost("/submitTask", (SubmitTaskRequest request, ILogger<Program> logger, 
         source = request.Source
     };
 
-    // Сериализуем конверт в JSON для помещения в Redis.
-    var json = JsonSerializer.Serialize(envelope);
+    var json = JsonSerializer.Serialize(envelope); // сериализуем конверт в JSON
 
     // Логируем факт приёма задачи (полезно для отладки и аудита).
     logger.LogInformation("Task accepted: taskId={TaskId}, type={Type}, source={Source}, priority={Priority}",
-        taskId, request.Type, request.Source, request.Priority);
+        taskId, request.Type, request.Source, request.Priority); // пишем лог о принятии задачи
 
-    // Кладём JSON в Redis-список слева (ListLeftPush) — это реализует очередь.
-    redis.GetDatabase().ListLeftPush(queueKey, json);
+    var db = redis.GetDatabase(); // получаем объект IDatabase для операций с Redis
+
+    // Stream-only: читаем ключ stream из конфигурации (мы проверили его наличие заранее).
+    var streamKey = config["Redis:StreamKey"]!; // non-null после проверки на старте
+
+    // Пишем запись в stream через XADD — поля: taskId, enqueuedAt, type, payload и т.д.
+    await db.ExecuteAsync("XADD", streamKey, "*",
+        "taskId", taskId.ToString(),
+        "enqueuedAt", enqueuedAt.ToString("o"),
+        "type", request.Type ?? string.Empty,
+        "payload", JsonSerializer.Serialize(request.Payload),
+        "priority", request.Priority?.ToString() ?? string.Empty,
+        "source", request.Source ?? string.Empty);
+
+    // Записываем per-task статус, чтобы producer/клиенты могли проверить состояние позже.
+    await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "enqueued", enqueuedAt }));
+
+    logger.LogInformation("Task enqueued to stream: taskId={TaskId}, stream={StreamKey}", taskId, streamKey); // лог о записи в stream
 
     // Логируем факт помещения в очередь.
-    logger.LogInformation("Task enqueued: taskId={TaskId}, queue={QueueKey}", taskId, queueKey);
+    logger.LogInformation("Task enqueued: taskId={TaskId}", taskId); // финальный лог
 
     // Возвращаем 202 Accepted с телом, содержащим id задачи и время постановки в очередь.
     return Results.Accepted(value: new SubmitTaskResponse
@@ -184,7 +192,32 @@ app.MapPost("/submitTask", (SubmitTaskRequest request, ILogger<Program> logger, 
         TaskId = taskId,
         EnqueuedAt = enqueuedAt
     });
-}).RequireAuthorization("submit");
+}).RequireAuthorization("submit"); // endpoint требует политику submit
+
+// Новый endpoint для получения статуса задачи
+app.MapGet("/taskStatus/{taskId}", async (string taskId, IConnectionMultiplexer redis) =>
+{
+    // Берём базу Redis и читаем ключ статуса по taskId
+    var db = redis.GetDatabase(); // получаем IDatabase
+    var key = $"task:status:{taskId}"; // формируем ключ статуса
+    var status = await db.StringGetAsync(key); // читаем значение ключа
+
+    if (status.IsNullOrEmpty) // если статуса нет
+        return Results.NotFound(new { error = "Task status not found" }); // возвращаем 404
+
+    // Возвращаем распарсенный JSON статуса
+    try
+    {
+        var statusStr = (string)status; // конвертируем RedisValue в строку
+        var doc = JsonDocument.Parse(statusStr); // пробуем распарсить JSON
+        return Results.Ok(JsonSerializer.Deserialize<object>(statusStr)); // возвращаем объект
+    }
+    catch
+    {
+        // Если значение невалидный JSON — возвращаем его как строку
+        return Results.Ok(new { status = (string)status }); // возвращаем raw строку
+    }
+});
 
 // Запускаем приложение и начинаем принимать HTTP-запросы.
-app.Run();
+app.Run(); // стартуем web host

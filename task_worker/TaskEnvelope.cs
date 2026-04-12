@@ -8,11 +8,34 @@ namespace task_worker
     /// </summary>
     public sealed class TaskEnvelope
     {
+        /// <summary>
+        /// Уникальный идентификатор задачи (GUID), сгенерированный источником.
+        /// </summary>
         public Guid TaskId { get; init; }
+
+        /// <summary>
+        /// Время постановки задачи в очередь (UTC).
+        /// </summary>
         public DateTimeOffset EnqueuedAt { get; init; }
+
+        /// <summary>
+        /// Тип задачи (строковый идентификатор), используемый для выбора worker-а.
+        /// </summary>
         public string? Type { get; init; }
+
+        /// <summary>
+        /// Произвольный JSON-payload задачи. Используем JsonElement для безопасной работы с произвольным JSON.
+        /// </summary>
         public JsonElement Payload { get; init; } // используем JsonElement для безопасной работы с произвольным JSON
+
+        /// <summary>
+        /// Приоритет задачи (если указан).
+        /// </summary>
         public int? Priority { get; init; }
+
+        /// <summary>
+        /// Источник задачи (например, имя сервиса или идентификатор пользователя), полезен для логирования.
+        /// </summary>
         public string? Source { get; init; }
     }
 }

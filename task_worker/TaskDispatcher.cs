@@ -15,12 +15,19 @@ namespace task_worker
         private readonly IEnumerable<ITaskWorker> _workers;
         private readonly ILogger<TaskDispatcher> _logger;
 
+        /// <summary>
+        /// Берёт зарегистрированные worker'ы из DI и logger.
+        /// </summary>
         public TaskDispatcher(IEnumerable<ITaskWorker> workers, ILogger<TaskDispatcher> logger)
         {
             _workers = workers;
             _logger = logger;
         }
 
+        /// <summary>
+        /// Находит worker по типу задачи и вызывает его обработчик.
+        /// В случае исключения возвращает неуспешный WorkerResult с текстом ошибки.
+        /// </summary>
         public async Task<WorkerResult> DispatchAsync(TaskEnvelope envelope, CancellationToken cancellationToken)
         {
             var type = envelope.Type ?? string.Empty;

@@ -1,0 +1,336 @@
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using StackExchange.Redis;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
+using System;
+using System.Collections.Generic;
+
+namespace task_worker
+{
+    /// <summary>
+    /// Фоновая служба, которая периодически проверяет pending-записи в consumer group
+    /// и claim-ит старые (idle > MinIdleMs) на себя для повторной обработки.
+    /// Универсальна — не зависит от типа задачи, использует TaskDispatcher для выполнения.
+    ///
+    /// Поддерживает два режима: XAUTOCLAIM (если Redis поддерживает) и fallback XPENDING+XCLAIM.
+    /// Настройки находятся в конфигурации секции "Reclaim" в файле task_worker/appsettings*.json
+    /// </summary>
+    public sealed class PendingReclaimer : BackgroundService
+    {
+        private readonly ILogger<PendingReclaimer> _logger;
+        private readonly IConnectionMultiplexer _redis;
+        private readonly TaskDispatcher _dispatcher;
+        private readonly string _streamKey; // имя Redis Stream
+        private readonly string _groupName; // имя consumer group
+        private readonly string _consumerName; // имя consumer для claim'ов
+        private readonly string _deadLetterStreamKey; // ключ DLQ
+        private readonly string _outgoingStreamKey; // ключ исходящего stream
+        private readonly int _intervalMs; // интервал между итерациями reclaimer'а
+        private readonly long _minIdleMs; // минимальное время простоя, после которого запись считается зависшей
+        private readonly int _claimCount; // количество записей на итерацию
+        private readonly int _maxRetries; // максимальное количество попыток перед DLQ
+        private readonly bool _useXAutoClaim; // флаг использования XAUTOCLAIM
+
+        public PendingReclaimer(ILogger<PendingReclaimer> logger, IConnectionMultiplexer redis, TaskDispatcher dispatcher, IConfiguration config)
+        {
+            _logger = logger; // логгер для записи событий
+            _redis = redis; // мультиплексор Redis
+            _dispatcher = dispatcher; // диспетчер для выполнения задач
+
+            // Конфигурация с дефолтами
+            _streamKey = config["Redis:StreamKey"] ?? "tasks:stream"; // stream по умолчанию
+            _groupName = config["Redis:GroupName"] ?? "task_consumers"; // group по умолчанию
+            // consumerName формируем как префикс + имя хоста + GUID, чтобы он был уникальным
+            _consumerName = (config["Reclaim:ConsumerPrefix"] ?? "reclaimer-") + Environment.MachineName + ":" + Guid.NewGuid().ToString("N");
+            _deadLetterStreamKey = config["Redis:DeadLetterStreamKey"] ?? "tasks:dead"; // DLQ
+            _outgoingStreamKey = config["Redis:OutgoingStreamKey"] ?? "tasks:outgoing"; // исходящий stream
+
+            // Читаем параметры reclaimer'а из конфигурации (в task_worker/appsettings.Development.json должны быть добавлены)
+            _intervalMs = int.TryParse(config["Reclaim:IntervalMs"], out var i) ? i : 30000; // 30s по умолчанию
+            _minIdleMs = long.TryParse(config["Reclaim:MinIdleMs"], out var m) ? m : 60000; // 60s по умолчанию
+            _claimCount = int.TryParse(config["Reclaim:ClaimCount"], out var c) ? c : 10; // batch size
+            _maxRetries = int.TryParse(config["Reclaim:MaxRetries"], out var r) ? r : 5; // max attempts
+
+            // Флаг включает использование XAUTOCLAIM (если Redis поддерживает)
+            _useXAutoClaim = bool.TryParse(config["Reclaim:UseXAutoClaim"], out var ux) ? ux : true;
+        }
+
+        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        {
+            var db = _redis.GetDatabase(); // получаем базу для команд
+
+            _logger.LogInformation("PendingReclaimer started. Stream={Stream}, Group={Group}, Consumer={Consumer}, UseXAutoClaim={UseXAutoClaim}", _streamKey, _groupName, _consumerName, _useXAutoClaim);
+
+            // Попытка создать consumer group на случай, если воркер раньше не создавал её.
+            try
+            {
+                await db.ExecuteAsync("XGROUP", "CREATE", _streamKey, _groupName, "$", "MKSTREAM");
+            }
+            catch (RedisServerException ex)
+            {
+                // BUSYGROUP означает, что группа уже существует — это нормально
+                if (ex.Message is null || !ex.Message.Contains("BUSYGROUP", StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.LogWarning(ex, "Unexpected error while creating consumer group in reclaimer");
+                }
+            }
+
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try
+                {
+                    // Если включён XAUTOCLAIM — сначала пробуем его
+                    if (_useXAutoClaim)
+                    {
+                        try
+                        {
+                            // XAUTOCLAIM <key> <group> <consumer> <min-idle-ms> <start> [COUNT <count>]
+                            // start используем 0-0, чтобы искать по всем pending
+                            var xautoRes = await db.ExecuteAsync("XAUTOCLAIM", _streamKey, _groupName, _consumerName, _minIdleMs.ToString(), "0-0", "COUNT", _claimCount);
+
+                            if (!xautoRes.IsNull)
+                            {
+                                // Формат ответа: [ next-start-id, [ [id, [field, value, ...]], ... ] ]
+                                var xautoArr = (RedisResult[])xautoRes;
+                                if (xautoArr.Length >= 2)
+                                {
+                                    var entriesRes = xautoArr[1];
+                                    if (!entriesRes.IsNull)
+                                    {
+                                        var entries = (RedisResult[])entriesRes;
+                                        // Обрабатываем каждую запись, как если бы мы её claim'или
+                                        await ProcessClaimedEntries(entries, db);
+                                    }
+                                }
+                            }
+
+                            // Если XAUTOCLAIM сработал успешно, ждем интервал и переходим к следующей итерации
+                            await Task.Delay(_intervalMs, stoppingToken);
+                            continue;
+                        }
+                        catch (RedisServerException ex)
+                        {
+                            // Если команда не поддерживается (старый Redis) или произошла ошибка, логируем и упадём в XPENDING+XCLAIM
+                            _logger.LogWarning(ex, "XAUTOCLAIM failed or not supported, will fallback to XPENDING+XCLAIM");
+                        }
+                    }
+
+                    // Если XAUTOCLAIM не сработал или выключён — fallback на XPENDING + XCLAIM
+                    // Получаем pending записи: id, consumer, idle(ms), deliveries
+                    var pending = await db.ExecuteAsync("XPENDING", _streamKey, _groupName, "-", "+", _claimCount);
+
+                    if (pending.IsNull)
+                    {
+                        await Task.Delay(_intervalMs, stoppingToken);
+                        continue;
+                    }
+
+                    var pendingArr = (RedisResult[])pending;
+                    var toClaim = new List<string>();
+
+                    foreach (var item in pendingArr)
+                    {
+                        var parts = (RedisResult[])item; // [id, consumer, idle, deliveries]
+                        var id = (string)parts[0];
+                        var idleStr = parts[2].ToString();
+
+                        if (!long.TryParse(idleStr, out var idle))
+                            continue;
+
+                        if (idle >= _minIdleMs)
+                        {
+                            toClaim.Add(id);
+                        }
+                    }
+
+                    if (toClaim.Count == 0)
+                    {
+                        await Task.Delay(_intervalMs, stoppingToken);
+                        continue;
+                    }
+
+                    // Ограничим количество claim-ов за итерацию
+                    var batch = toClaim.Count > _claimCount ? toClaim.GetRange(0, _claimCount) : toClaim;
+
+                    // Для каждого id делаем XCLAIM и обрабатываем
+                    foreach (var id in batch)
+                    {
+                        try
+                        {
+                            var claimRes = await db.ExecuteAsync("XCLAIM", _streamKey, _groupName, _consumerName, _minIdleMs.ToString(), id);
+                            if (claimRes.IsNull)
+                                continue;
+
+                            var claimArr = (RedisResult[])claimRes; // массив заявленных записей
+                            if (claimArr.Length == 0)
+                                continue;
+
+                            // claimArr содержит элементы в формате [id, [field, value, ...]]
+                            await ProcessClaimedEntries(claimArr, db);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(ex, "Error while XCLAIM id={Id}", id);
+                        }
+                    }
+
+                    // Пауза перед следующей итерацией
+                    await Task.Delay(_intervalMs, stoppingToken);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    // аккуратно выходим
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Unhandled error in PendingReclaimer loop");
+                    await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                }
+            }
+
+            _logger.LogInformation("PendingReclaimer stopping");
+
+            // Вспомогательный метод: обработка массива заявленных записей из XCLAIM/XAUTOCLAIM
+            async Task ProcessClaimedEntries(RedisResult[] entries, IDatabase db)
+            {
+                foreach (var rawEntry in entries)
+                {
+                    try
+                    {
+                        var entry = (RedisResult[])rawEntry; // [id, [field, value, ...]]
+                        var entryId = (string)entry[0];
+                        var keyVals = (RedisResult[])entry[1];
+
+                        // Собираем словарь полей
+                        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        for (int i = 0; i < keyVals.Length; i += 2)
+                        {
+                            var k = (string)keyVals[i];
+                            var v = (string)keyVals[i + 1];
+                            dict[k] = v;
+                        }
+
+                        // Достаём taskId
+                        if (!dict.TryGetValue("taskId", out var taskIdStr) || !Guid.TryParse(taskIdStr, out var taskId))
+                        {
+                            // если нет taskId — перемещаем в DLQ и ACK
+                            await SendToDeadLetterAsync(db, entryId, dict, "missing taskId");
+                            await AcknowledgeAsync(db, entryId);
+                            continue;
+                        }
+
+                        // Увеличиваем счётчик попыток обработки
+                        var attemptsKey = $"task:attempts:{taskId}";
+                        var attempts = (long)await db.StringIncrementAsync(attemptsKey);
+
+                        if (attempts > _maxRetries)
+                        {
+                            // превышен лимит — перемещаем в DLQ и ACK
+                            await SendToDeadLetterAsync(db, entryId, dict, $"max attempts {attempts}");
+                            await AcknowledgeAsync(db, entryId);
+                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", attempts, processedAt = DateTimeOffset.UtcNow }));
+                            continue;
+                        }
+
+                        // Строим TaskEnvelope
+                        JsonElement payload = default;
+                        if (dict.TryGetValue("payload", out var payloadStr))
+                        {
+                            try
+                            {
+                                using var doc = JsonDocument.Parse(payloadStr);
+                                payload = doc.RootElement.Clone();
+                            }
+                            catch
+                            {
+                                // Некорректный payload — отправляем в DLQ
+                                await SendToDeadLetterAsync(db, entryId, dict, "invalid payload json");
+                                await AcknowledgeAsync(db, entryId);
+                                continue;
+                            }
+                        }
+
+                        var envelope = new TaskEnvelope
+                        {
+                            TaskId = taskId,
+                            EnqueuedAt = dict.TryGetValue("enqueuedAt", out var enqStr) && DateTimeOffset.TryParse(enqStr, out var enq) ? enq : DateTimeOffset.UtcNow,
+                            Type = dict.TryGetValue("type", out var t) ? t : null,
+                            Payload = payload,
+                            Priority = dict.TryGetValue("priority", out var pr) && int.TryParse(pr, out var pp) ? pp : (int?)null,
+                            Source = dict.TryGetValue("source", out var s) ? s : null
+                        };
+
+                        // Обновляем статус processing
+                        await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "processing", startedAt = DateTimeOffset.UtcNow, attempts }));
+
+                        // Вызываем dispatcher
+                        WorkerResult res;
+                        try
+                        {
+                            res = await _dispatcher.DispatchAsync(envelope, CancellationToken.None);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(ex, "Dispatcher failed while processing reclaimed entry {EntryId}", entryId);
+                            // Оставляем запись в pending (мы владеем ею), но обновляем статус
+                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", error = ex.Message, attempts, processedAt = DateTimeOffset.UtcNow }));
+                            continue;
+                        }
+
+                        if (res.Success)
+                        {
+                            // На успех — ACK и XADD в outgoing, обновляем статус
+                            var outgoingJson = JsonSerializer.Serialize(new { envelope.TaskId, envelope.Type, processedAt = DateTimeOffset.UtcNow, success = true, result = res.OutgoingPayload });
+                            await db.ExecuteAsync("XADD", _outgoingStreamKey, "*", "taskId", envelope.TaskId.ToString(), "payload", outgoingJson);
+                            await AcknowledgeAsync(db, entryId);
+                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "succeeded", processedAt = DateTimeOffset.UtcNow }));
+                            _logger.LogInformation("Reclaimed task processed successfully: taskId={TaskId}", taskId);
+                        }
+                        else
+                        {
+                            // На неуспех — обновляем status; оставляем запись в pending для retry
+                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", error = res.ErrorMessage, attempts, processedAt = DateTimeOffset.UtcNow }));
+                            _logger.LogWarning("Reclaimed task processing failed: taskId={TaskId}, error={Error}", taskId, res.ErrorMessage);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Error while processing claimed entries");
+                    }
+                }
+
+                async Task AcknowledgeAsync(IDatabase d, string id)
+                {
+                    try
+                    {
+                        await d.ExecuteAsync("XACK", _streamKey, _groupName, id);
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogError(e, "Failed to XACK id={Id}", id);
+                    }
+                }
+
+                async Task SendToDeadLetterAsync(IDatabase d, string id, Dictionary<string, string> dict, string error)
+                {
+                    try
+                    {
+                        var rawJson = JsonSerializer.Serialize(dict);
+                        await d.ExecuteAsync("XADD", _deadLetterStreamKey, "*",
+                            "originalId", id,
+                            "raw", rawJson,
+                            "error", error,
+                            "failedAt", DateTimeOffset.UtcNow.ToString("o"));
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogError(e, "Failed to send entry {EntryId} to DLQ", id);
+                    }
+                }
+            }
+        }
+    }
+}
