@@ -12,11 +12,8 @@ namespace task_worker
 {
     /// <summary>
     /// Фоновая служба, которая периодически проверяет pending-записи в consumer group
-    /// и claim-ит старые (idle > MinIdleMs) на себя для повторной обработки.
+    /// и claim-ит старые (idle &gt; MinIdleMs) на себя для повторной обработки.
     /// Универсальна — не зависит от типа задачи, использует TaskDispatcher для выполнения.
-    ///
-    /// Поддерживает два режима: XAUTOCLAIM (если Redis поддерживает) и fallback XPENDING+XCLAIM.
-    /// Настройки находятся в конфигурации секции "Reclaim" в файле task_worker/appsettings*.json
     /// </summary>
     public sealed class PendingReclaimer : BackgroundService
     {
@@ -34,6 +31,9 @@ namespace task_worker
         private readonly int _maxRetries; // максимальное количество попыток перед DLQ
         private readonly bool _useXAutoClaim; // флаг использования XAUTOCLAIM
 
+        /// <summary>
+        /// Конструктор PendingReclaimer: читает конфигурацию и настраивает параметры работы.
+        /// </summary>
         public PendingReclaimer(ILogger<PendingReclaimer> logger, IConnectionMultiplexer redis, TaskDispatcher dispatcher, IConfiguration config)
         {
             _logger = logger; // логгер для записи событий
@@ -58,6 +58,10 @@ namespace task_worker
             _useXAutoClaim = bool.TryParse(config["Reclaim:UseXAutoClaim"], out var ux) ? ux : true;
         }
 
+        /// <summary>
+        /// Основной цикл службы: периодически выполняет XAUTOCLAIM или XPENDING+XCLAIM,
+        /// затем обрабатывает заявленные записи через диспетчер и при необходимости перемещает их в DLQ.
+        /// </summary>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             var db = _redis.GetDatabase(); // получаем базу для команд
@@ -82,7 +86,7 @@ namespace task_worker
             {
                 try
                 {
-                    // Если включён XAUTOCLAIM — сначала пробуем его
+                    // Если включён XAUTOCLAIM — используем его и НЕ выполняем XPENDING+XCLAIM в той же итерации.
                     if (_useXAutoClaim)
                     {
                         try
@@ -194,6 +198,7 @@ namespace task_worker
             _logger.LogInformation("PendingReclaimer stopping");
 
             // Вспомогательный метод: обработка массива заявленных записей из XCLAIM/XAUTOCLAIM
+            // Примечание: это локальная функция, поэтому используем обычный комментарий.
             async Task ProcessClaimedEntries(RedisResult[] entries, IDatabase db)
             {
                 foreach (var rawEntry in entries)

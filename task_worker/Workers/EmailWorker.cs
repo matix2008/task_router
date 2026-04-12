@@ -5,18 +5,24 @@ using System.Threading.Tasks;
 namespace task_worker.Workers
 {
     /// <summary>
-    /// Пример worker-а для задач типа "send-email". Здесь показан каркас — в реальном приложении
-    /// нужно интегрировать SMTP/сервис отправки сообщений и обработку ошибок.
+    /// Worker для обработки задач типа "send-email". В примере имитирует доставку письма.
     /// </summary>
     public sealed class EmailWorker : ITaskWorker
     {
+        /// <summary>
+        /// Обрабатывает задачи типа "send-email".
+        /// </summary>
         public bool CanHandle(string type) => string.Equals(type, "send-email", StringComparison.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// Обрабатывает отправку письма: проверяет наличие поля "to" в payload и эмулирует задержку отправки.
+        /// Возвращает результат с информацией о доставке.
+        /// </summary>
         public async Task<WorkerResult> HandleAsync(TaskEnvelope envelope, CancellationToken cancellationToken = default)
         {
             try
             {
-                // Ожидаем, что payload содержит { to: string, subject: string, body: string }.
+                // Ожидаем, что payload содержит { to: string, subject: string, body: string }
                 var doc = envelope.Payload;
 
                 if (!doc.TryGetProperty("to", out var toProp))
@@ -24,7 +30,7 @@ namespace task_worker.Workers
 
                 var to = toProp.GetString();
 
-                // Здесь должна быть логика отправки письма. Для примера — симулируем задержку.
+                // Эмулируем отправку письма
                 await Task.Delay(200, cancellationToken);
 
                 return new WorkerResult

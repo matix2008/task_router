@@ -14,15 +14,6 @@ namespace task_worker
     /// Фоновая служба-воркер, реализованная поверх Redis Streams (consumer group).
     /// Читает записи из stream'а, dispatch'ит их на worker'ы, ACK'ит и записывает результаты
     /// в исходящий stream или в dead-letter при ошибках. Также обновляет per-task статус.
-    ///
-    /// Комментарии и поведение:
-    /// - При старте создаём consumer group (если ещё не создана).
-    /// - Читаем новые записи командой XREADGROUP BLOCK ... STREAMS streamKey >
-    /// - После успешной обработки делаем XACK и XADD в исходящий stream, обновляем status key.
-    /// - При ошибке перемещаем запись в DLQ (tasks:dead) и XACK'им оригинал, чтобы она не оставалась в pending.
-    ///
-    /// Примечание: это упрощённая реализация — можно добавить логику XCLAIM/XPENDING для обработки "зависших" записей
-    /// и счётчик попыток (retry) с экспоненциальной задержкой.
     /// </summary>
     public sealed class WorkerBackgroundService : BackgroundService
     {
@@ -37,6 +28,9 @@ namespace task_worker
         private readonly int _readBlockMs;
         private readonly int _readCount;
 
+        /// <summary>
+        /// Конструктор фоновой службы воркера. Считывает конфигурацию и настраивает параметры чтения streams.
+        /// </summary>
         public WorkerBackgroundService(
             ILogger<WorkerBackgroundService> logger,
             IConnectionMultiplexer redis,
@@ -60,6 +54,10 @@ namespace task_worker
             _readCount = int.TryParse(config["Redis:ReadCount"], out var c) ? c : 1; // читать по 1 записи за раз
         }
 
+        /// <summary>
+        /// Основной цикл фоновой службы: читает новые записи из stream через XREADGROUP, обрабатывает их через dispatcher,
+        /// записывает результат в исходящий stream и ACK'ит оригинальную запись, либо перемещает в DLQ при ошибке.
+        /// </summary>
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             var db = _redis.GetDatabase();
@@ -246,6 +244,11 @@ namespace task_worker
             _logger.LogInformation("WorkerBackgroundService stopping.");
 
             // Локальные helper-методы
+            /// <summary>
+            /// ACK'ит запись в stream как обработанную (XACK).
+            /// </summary>
+            /// <param name="d">Подключение к базе данных Redis.</param>
+            /// <param name="id">ID записи для ACK.</param>
             async Task AcknowledgeAsync(IDatabase d, string id)
             {
                 try
@@ -258,6 +261,13 @@ namespace task_worker
                 }
             }
 
+            /// <summary>
+            /// Отправляет запись в dead-letter очередь (DLQ) в случае ошибки обработки.
+            /// </summary>
+            /// <param name="d">Подключение к базе данных Redis.</param>
+            /// <param name="id">ID оригинальной записи.</param>
+            /// <param name="entryArrLocal">Массив записей из stream (для извлечения полей).</param>
+            /// <param name="error">Сообщение об ошибке.</param>
             async Task SendToDeadLetterAsync(IDatabase d, string id, RedisResult[] entryArrLocal, string error)
             {
                 try

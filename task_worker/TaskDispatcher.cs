@@ -3,6 +3,8 @@ using StackExchange.Redis;
 using System.Text.Json;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Threading;
+using System.Collections.Generic;
 
 namespace task_worker
 {
@@ -28,6 +30,9 @@ namespace task_worker
         /// Находит worker по типу задачи и вызывает его обработчик.
         /// В случае исключения возвращает неуспешный WorkerResult с текстом ошибки.
         /// </summary>
+        /// <param name="envelope">Оболочка задачи для обработки.</param>
+        /// <param name="cancellationToken">Токен отмены для прерывания обработки.</param>
+        /// <returns>Результат работы worker-а.</returns>
         public async Task<WorkerResult> DispatchAsync(TaskEnvelope envelope, CancellationToken cancellationToken)
         {
             var type = envelope.Type ?? string.Empty;
