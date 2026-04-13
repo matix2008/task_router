@@ -30,6 +30,8 @@ namespace task_worker
         private readonly int _claimCount; // количество записей на итерацию
         private readonly int _maxRetries; // максимальное количество попыток перед DLQ
         private readonly bool _useXAutoClaim; // флаг использования XAUTOCLAIM
+        private readonly TimeSpan _statusTtl; // TTL для task:status
+        private readonly TimeSpan _attemptsTtl; // TTL для task:attempts
 
         /// <summary>
         /// Конструктор PendingReclaimer: читает конфигурацию и настраивает параметры работы.
@@ -56,6 +58,12 @@ namespace task_worker
 
             // Флаг включает использование XAUTOCLAIM (если Redis поддерживает)
             _useXAutoClaim = bool.TryParse(config["Reclaim:UseXAutoClaim"], out var ux) ? ux : true;
+
+            // TTL для статусов и попыток (в днях) — согласуем с WorkerBackgroundService
+            var statusDays = int.TryParse(config["Reclaim:StatusTtlDays"], out var sd) ? sd : 7;
+            var attemptsDays = int.TryParse(config["Reclaim:AttemptsTtlDays"], out var ad) ? ad : 7;
+            _statusTtl = TimeSpan.FromDays(statusDays);
+            _attemptsTtl = TimeSpan.FromDays(attemptsDays);
         }
 
         /// <summary>
@@ -236,16 +244,53 @@ namespace task_worker
                             continue;
                         }
 
-                        // Увеличиваем счётчик попыток обработки
+                        // Before processing: check if task already succeeded to avoid duplicate work
+                        var statusKey = $"task:status:{taskId}";
+                        try
+                        {
+                            var existingStatus = await db.StringGetAsync(statusKey);
+                            if (!existingStatus.IsNullOrEmpty && existingStatus.ToString().Contains("\"succeeded\"", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Если задача уже помечена как succeeded — ACK'им оригинал и пропускаем
+                                await AcknowledgeAsync(db, entryId);
+                                processed++;
+                                continue;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to read status for taskId={TaskId}", taskId);
+                        }
+
+                        // Увеличиваем счётчик попыток обработки и ставим TTL (best-effort)
                         var attemptsKey = $"task:attempts:{taskId}";
                         var attempts = (long)await db.StringIncrementAsync(attemptsKey);
+                        try
+                        {
+                            await db.KeyExpireAsync(attemptsKey, _attemptsTtl);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to set TTL for attemptsKey={Key}", attemptsKey);
+                        }
 
                         if (attempts > _maxRetries)
                         {
                             // превышен лимит — перемещаем в DLQ и ACK
                             await SendToDeadLetterAsync(db, entryId, dict, $"max attempts {attempts}");
                             await AcknowledgeAsync(db, entryId);
-                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", attempts, processedAt = DateTimeOffset.UtcNow }));
+
+                            // записываем статус с TTL
+                            try
+                            {
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", attempts, processedAt = DateTimeOffset.UtcNow }), _statusTtl);
+                                await db.KeyExpireAsync(attemptsKey, _attemptsTtl);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogWarning(ex, "Failed to set final TTL/status for taskId={TaskId}", taskId);
+                            }
+
                             processed++;
                             continue;
                         }
@@ -264,6 +309,18 @@ namespace task_worker
                                 // Некорректный payload — отправляем в DLQ
                                 await SendToDeadLetterAsync(db, entryId, dict, "invalid payload json");
                                 await AcknowledgeAsync(db, entryId);
+
+                                // записываем статус с TTL
+                                try
+                                {
+                                    await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = "invalid payload json", processedAt = DateTimeOffset.UtcNow }), _statusTtl);
+                                    await db.KeyExpireAsync(attemptsKey, _attemptsTtl);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger.LogWarning(ex, "Failed to set TTL/status for taskId={TaskId}", taskId);
+                                }
+
                                 processed++;
                                 continue;
                             }
@@ -280,7 +337,15 @@ namespace task_worker
                         };
 
                         // Обновляем статус processing
-                        await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "processing", startedAt = DateTimeOffset.UtcNow, attempts }));
+                        try
+                        {
+                            await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "processing", startedAt = DateTimeOffset.UtcNow, attempts }));
+                            await db.KeyExpireAsync(statusKey, _statusTtl);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "Failed to set processing status TTL for taskId={TaskId}", taskId);
+                        }
 
                         // Вызываем dispatcher
                         WorkerResult res;
@@ -292,7 +357,16 @@ namespace task_worker
                         {
                             _logger.LogError(ex, "Dispatcher failed while processing reclaimed entry {EntryId}", entryId);
                             // Оставляем запись в pending (мы владеем ею), но обновляем статус
-                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", error = ex.Message, attempts, processedAt = DateTimeOffset.UtcNow }));
+                            try
+                            {
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = ex.Message, attempts, processedAt = DateTimeOffset.UtcNow }), _statusTtl);
+                                await db.KeyExpireAsync(attemptsKey, _attemptsTtl);
+                            }
+                            catch (Exception warnEx)
+                            {
+                                _logger.LogWarning(warnEx, "Failed to set failed status TTL for taskId={TaskId}", taskId);
+                            }
+
                             processed++;
                             continue;
                         }
@@ -303,13 +377,33 @@ namespace task_worker
                             var outgoingJson = JsonSerializer.Serialize(new { envelope.TaskId, envelope.Type, processedAt = DateTimeOffset.UtcNow, success = true, result = res.OutgoingPayload });
                             await db.ExecuteAsync("XADD", _outgoingStreamKey, "*", "taskId", envelope.TaskId.ToString(), "payload", outgoingJson);
                             await AcknowledgeAsync(db, entryId);
-                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "succeeded", processedAt = DateTimeOffset.UtcNow }));
+
+                            // записываем статус succeeded с TTL и удаляем attempts
+                            try
+                            {
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "succeeded", processedAt = DateTimeOffset.UtcNow }), _statusTtl);
+                                await db.KeyDeleteAsync(attemptsKey);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogWarning(ex, "Failed to set succeeded status TTL or delete attempts for taskId={TaskId}", taskId);
+                            }
+
                             _logger.LogInformation("Reclaimed task processed successfully: taskId={TaskId}", taskId);
                         }
                         else
                         {
                             // На неуспех — обновляем status; оставляем запись в pending для retry
-                            await db.StringSetAsync($"task:status:{taskId}", JsonSerializer.Serialize(new { state = "failed", error = res.ErrorMessage, attempts, processedAt = DateTimeOffset.UtcNow }));
+                            try
+                            {
+                                await db.StringSetAsync(statusKey, JsonSerializer.Serialize(new { state = "failed", error = res.ErrorMessage, attempts, processedAt = DateTimeOffset.UtcNow }), _statusTtl);
+                                await db.KeyExpireAsync(attemptsKey, _attemptsTtl);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogWarning(ex, "Failed to set failed status TTL for taskId={TaskId}", taskId);
+                            }
+
                             _logger.LogWarning("Reclaimed task processing failed: taskId={TaskId}, error={Error}", taskId, res.ErrorMessage);
                         }
 
@@ -346,6 +440,23 @@ namespace task_worker
                         "raw", rawJson,
                         "error", error,
                         "failedAt", DateTimeOffset.UtcNow.ToString("o"));
+
+                    // ставим TTL для status/attempts если есть taskId
+                    try
+                    {
+                        if (dict.TryGetValue("taskId", out var tid) && !string.IsNullOrEmpty(tid))
+                        {
+                            var statusKey = $"task:status:{tid}";
+                            await d.KeyExpireAsync(statusKey, _statusTtl);
+
+                            var attemptsKey = $"task:attempts:{tid}";
+                            await d.KeyExpireAsync(attemptsKey, _attemptsTtl);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Failed to set TTLs after DLQ for id={Id}", id);
+                    }
                 }
                 catch (Exception e)
                 {
